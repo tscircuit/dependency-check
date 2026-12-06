@@ -11,11 +11,16 @@ const INTERNAL_PACKAGE_LIST: string[] = [
   // Example: "@tscircuit/schematic",
 ]
 
-interface CheckOptions {
+export interface CheckOptions {
   package_type: "internal_lib" | "bundled_lib"
   peer_deps_should_be_asterisk: boolean
   additional_internal_modules?: string[]
   ignore_packages?: string[]
+}
+
+interface DependencyManifest {
+  dependencies?: Record<string, unknown>
+  peerDependencies?: Record<string, unknown>
 }
 
 // Default options
@@ -29,7 +34,7 @@ const defaultOptions: CheckOptions = {
 /**
  * Checks if a package is considered an internal module
  */
-function isInternalModule(
+export function isInternalModule(
   packageName: string,
   additionalModules: string[] = [],
 ): boolean {
@@ -56,10 +61,139 @@ function isInternalModule(
   return false
 }
 
+// Bun writes bun.lock as JSONC (trailing commas and optional comments).
+function parseJsonc(content: string): any {
+  let out = ""
+  let inString = false
+  let escaped = false
+
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i]
+    const next = content[i + 1]
+
+    if (inString) {
+      out += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+
+    if (ch === "/" && next === "/") {
+      i += 2
+      while (i < content.length && content[i] !== "\n") i++
+      if (i < content.length) out += "\n"
+      continue
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2
+      while (
+        i < content.length &&
+        !(content[i] === "*" && content[i + 1] === "/")
+      ) {
+        i++
+      }
+      i++
+      continue
+    }
+
+    if (ch === ",") {
+      let j = i + 1
+      while (j < content.length && /\s/.test(content[j]!)) j++
+      if (content[j] === "}" || content[j] === "]") {
+        continue
+      }
+    }
+
+    out += ch
+  }
+
+  return JSON.parse(out)
+}
+
+function validateDependencyManifest(
+  manifest: DependencyManifest,
+  sourcePrefix: string,
+  options: CheckOptions,
+  result: { success: boolean; errors: string[] },
+) {
+  const { dependencies = {}, peerDependencies = {} } = manifest
+  const depsLabel = sourcePrefix
+    ? `${sourcePrefix} dependencies`
+    : "dependencies"
+  const peerDepsLabel = sourcePrefix
+    ? `${sourcePrefix} peerDependencies`
+    : "peerDependencies"
+
+  if (options.package_type === "internal_lib") {
+    for (const [dep] of Object.entries(dependencies)) {
+      if (
+        isInternalModule(dep, options.additional_internal_modules) &&
+        !options.ignore_packages?.includes(dep)
+      ) {
+        result.success = false
+        result.errors.push(
+          `Internal module "${dep}" found in ${depsLabel}. It should be in peerDependencies or devDependencies.`,
+        )
+      }
+    }
+
+    if (options.peer_deps_should_be_asterisk) {
+      for (const [dep, version] of Object.entries(peerDependencies)) {
+        if (
+          isInternalModule(dep, options.additional_internal_modules) &&
+          version !== "*" &&
+          !options.ignore_packages?.includes(dep)
+        ) {
+          result.success = false
+          result.errors.push(
+            `Internal module "${dep}" in ${peerDepsLabel} should use "*" as version.`,
+          )
+        }
+      }
+    }
+  } else if (options.package_type === "bundled_lib") {
+    for (const [dep] of Object.entries(dependencies)) {
+      if (
+        isInternalModule(dep, options.additional_internal_modules) &&
+        !options.ignore_packages?.includes(dep)
+      ) {
+        result.success = false
+        result.errors.push(
+          `Internal module "${dep}" found in ${depsLabel}. Bundled libs cannot have internal dependencies.`,
+        )
+      }
+    }
+
+    for (const [dep] of Object.entries(peerDependencies)) {
+      if (
+        isInternalModule(dep, options.additional_internal_modules) &&
+        !options.ignore_packages?.includes(dep)
+      ) {
+        result.success = false
+        result.errors.push(
+          `Internal module "${dep}" found in ${peerDepsLabel}. Bundled libs cannot have internal peer dependencies.`,
+        )
+      }
+    }
+  }
+}
+
 /**
- * Check package.json dependencies against the rules
+ * Check package.json (and sibling bun.lock workspaces, if present) dependencies against the rules
  */
-function checkDependencies(
+export function checkDependencies(
   packageJsonPath: string,
   options: CheckOptions = defaultOptions,
 ): { success: boolean; errors: string[] } {
@@ -70,74 +204,43 @@ function checkDependencies(
     const packageJsonContent = fs.readFileSync(packageJsonPath, "utf-8")
     const packageJson = JSON.parse(packageJsonContent)
 
-    // Get dependencies sections
-    const {
-      dependencies = {},
-      peerDependencies = {},
-      devDependencies = {},
-    } = packageJson
-
-    // Check based on package_type
-    if (options.package_type === "internal_lib") {
-      // Check regular dependencies for internal packages
-      for (const [dep, version] of Object.entries(dependencies)) {
-        if (
-          isInternalModule(dep, options.additional_internal_modules) &&
-          !options.ignore_packages?.includes(dep)
-        ) {
-          result.success = false
-          result.errors.push(
-            `Internal module "${dep}" found in dependencies. It should be in peerDependencies or devDependencies.`,
-          )
-        }
-      }
-
-      // Check peer dependencies version format if required
-      if (options.peer_deps_should_be_asterisk) {
-        for (const [dep, version] of Object.entries(peerDependencies)) {
-          if (
-            isInternalModule(dep, options.additional_internal_modules) &&
-            version !== "*" &&
-            !options.ignore_packages?.includes(dep)
-          ) {
-            result.success = false
-            result.errors.push(
-              `Internal module "${dep}" in peerDependencies should use "*" as version.`,
-            )
-          }
-        }
-      }
-    } else if (options.package_type === "bundled_lib") {
-      // For bundled_lib, no internal package should be in dependencies or peerDependencies
-      for (const [dep, version] of Object.entries(dependencies)) {
-        if (
-          isInternalModule(dep, options.additional_internal_modules) &&
-          !options.ignore_packages?.includes(dep)
-        ) {
-          result.success = false
-          result.errors.push(
-            `Internal module "${dep}" found in dependencies. Bundled libs cannot have internal dependencies.`,
-          )
-        }
-      }
-
-      for (const [dep, version] of Object.entries(peerDependencies)) {
-        if (
-          isInternalModule(dep, options.additional_internal_modules) &&
-          !options.ignore_packages?.includes(dep)
-        ) {
-          result.success = false
-          result.errors.push(
-            `Internal module "${dep}" found in peerDependencies. Bundled libs cannot have internal peer dependencies.`,
-          )
-        }
-      }
-    }
+    validateDependencyManifest(packageJson, "", options, result)
   } catch (error: any) {
     result.success = false
     result.errors.push(
       `Error reading or parsing package.json: ${error.message}`,
     )
+    return result
+  }
+
+  const bunLockPath = path.join(path.dirname(packageJsonPath), "bun.lock")
+  if (fs.existsSync(bunLockPath)) {
+    try {
+      const bunLockContent = fs.readFileSync(bunLockPath, "utf-8")
+      const bunLock = parseJsonc(bunLockContent)
+      const workspaces = bunLock?.workspaces
+      if (workspaces && typeof workspaces === "object") {
+        for (const [workspaceKey, workspaceManifest] of Object.entries(
+          workspaces,
+        )) {
+          if (!workspaceManifest || typeof workspaceManifest !== "object") {
+            continue
+          }
+          const sourcePrefix = workspaceKey
+            ? `bun.lock (${workspaceKey})`
+            : "bun.lock"
+          validateDependencyManifest(
+            workspaceManifest as DependencyManifest,
+            sourcePrefix,
+            options,
+            result,
+          )
+        }
+      }
+    } catch (error: any) {
+      result.success = false
+      result.errors.push(`Error reading or parsing bun.lock: ${error.message}`)
+    }
   }
 
   return result
@@ -194,4 +297,6 @@ async function main() {
   }
 }
 
-main()
+if (import.meta.main) {
+  main()
+}
